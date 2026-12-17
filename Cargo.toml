@@ -1,0 +1,30 @@
+[package]
+name = "veelume-appdirs"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Veelume"]
+repository = "https://github.com/veelume/veelume-appdirs"
+description = "One folder layout and one logging setup for every Veelume app: config, data, cache, logs."
+rust-version = "1.85"
+
+[features]
+default = ["logging", "json"]
+# `AppDirs::logging()`: rolling log files, stderr in debug, a reloadable level, panic capture.
+logging = ["dep:tracing-subscriber", "dep:tracing-appender"]
+# `fs::load_json` / `fs::save_json` and friends.
+json = ["dep:serde", "dep:serde_json"]
+
+[dependencies]
+dirs = "6"
+tracing = "0.1"
+
+serde = { version = "1", optional = true }
+serde_json = { version = "1", optional = true }
+
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "registry"], optional = true }
+tracing-appender = { version = "0.2", optional = true }
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"

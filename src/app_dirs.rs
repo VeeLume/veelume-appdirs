@@ -142,11 +142,15 @@ impl AppDirs {
         &self.logs
     }
 
-    /// A per-app folder in the system temp dir. Not created.
+    /// Scratch space: `<cache>/tmp`. Not created; [`clear_cache`](Self::clear_cache)
+    /// empties it.
+    ///
+    /// Deliberately not the system temp dir: on Linux and macOS that is shared by
+    /// every user, so a predictable folder there could be made (or symlinked) by
+    /// someone else first. The cache is the user's own, and on the same volume as
+    /// the data, so a file finished here can be renamed into place.
     pub fn temp(&self) -> PathBuf {
-        std::env::temp_dir()
-            .join(&self.vendor)
-            .join(self.folder_name())
+        self.cache.join("tmp")
     }
 
     /// `name` (may contain `/`) under `kind`, with its parent folder created.
@@ -425,6 +429,7 @@ mod tests {
         assert_ne!(dirs.cache(), dirs.data());
         assert!(dirs.cache().starts_with(dirs::cache_dir().unwrap()));
         assert_eq!(dirs.logs(), dirs.data().join("logs"));
+        assert_eq!(dirs.temp(), dirs.cache().join("tmp"));
         #[cfg(windows)]
         {
             assert_eq!(dirs.config(), dirs::config_dir().unwrap().join("icu.veelume/hearth"));

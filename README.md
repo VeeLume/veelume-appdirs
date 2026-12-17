@@ -56,6 +56,7 @@ The prefix is the app name in upper case with `-` and `.` as `_` (`my-app` becom
 |---------------------|-----------------------------------------------------------------------------------------|
 | `MY_APP_DATA_DIR`   | all four folders go under one directory: `<dir>/config`, `<dir>/data`, `<dir>/cache`, `<dir>/logs`. For tests, portable installs, or pointing a dev build at release data. |
 | `MY_APP_PROFILE`    | a side-by-side instance (`my-app-dev-<profile>`). Debug builds only.                     |
+| `MY_APP_CHANNEL`    | `release` makes a debug build use the release build's files (`dev` is the default). Debug builds only. The two builds then share data, so a schema change in the debug build reaches real data; the log says so with a warning at start. |
 | `RUST_LOG`          | overrides the log level.                                                                 |
 
 The builder does the same in code: `AppDirs::builder("my-app").root(dir)`, `.profile("b")`,
@@ -83,6 +84,8 @@ returns a guard to hold for the life of the process.
   `dirs.take_last_crash()` returns its text once, so the next start can tell the user.
 - **Extra layers** with `.layer(…)`, for example forwarding to a host application. They filter
   themselves; the app's level does not apply to them.
+- **Open log folder** buttons call `dirs.reveal(Kind::Logs)`, which opens any of the folders in
+  Explorer, Finder or `xdg-open`.
 
 ## File helpers
 
@@ -97,13 +100,29 @@ returns a guard to hold for the life of the process.
 ## Moving an existing app over
 
 ```rust
+let dirs = AppDirs::new("my-app")?;
+// Adopt before logging starts: init creates the new logs folder.
 let db = dirs.adopt(old_root.join("my-app.db"), Kind::Data, "my-app.db");
+let logs = dirs.adopt(old_root.join("logs"), Kind::Logs, "");
+let _log = dirs.logging().former_names(["app"]).init()?;
+db.log(); // now the moves end up in the log
+logs.log();
+open_database(db.path());
 ```
 
 `adopt` moves a file or folder from where an older version kept it, unless the new place already
 has one; the old copy is then left alone. SQLite's `-wal`, `-shm` and `-journal` files come along
-with a database. Across drives it copies, then deletes. It returns the path to use: the new one,
-or the old one if the move failed (logged). Call it at start-up for each old location.
+with a database, all or nothing: if any part fails to move, what already moved is moved back, so a
+database is never separated from its WAL. Across drives it copies, then deletes.
+
+It returns an `Adoption`: `path()` is where to use the file (the new place, or the old one if the
+move failed), `moved()` says whether this run moved it, and `log()` writes the outcome. Because the
+moves usually happen before logging starts, `adopt` logs nothing by itself; call `log()` after
+`init()`.
+
+If the old logs were written under another file name, `.former_names(["app"])` lets them expire:
+on each start they count toward `keep` together with the new files, and the oldest former ones
+are deleted.
 
 ## Features
 

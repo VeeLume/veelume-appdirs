@@ -88,6 +88,7 @@ impl AppDirs {
             panic_hook: true,
             crash_marker: true,
             version: None,
+            former_names: Vec::new(),
             layers: Vec::new(),
         }
     }
@@ -119,6 +120,7 @@ pub struct LogBuilder<'a> {
     panic_hook: bool,
     crash_marker: bool,
     version: Option<String>,
+    former_names: Vec<String>,
     layers: Vec<BoxedLayer>,
 }
 
@@ -182,6 +184,20 @@ impl LogBuilder<'_> {
         self
     }
 
+    /// File names an older version logged under (e.g. `["app"]` for
+    /// `app.YYYY-MM-DD.log`). Their files count toward [`keep`](Self::keep)
+    /// together with the current ones, and on each start the oldest of them are
+    /// deleted, so adopted old logs expire instead of staying forever. Only
+    /// former files are ever deleted here; the current ones are pruned as usual.
+    pub fn former_names<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.former_names = names.into_iter().map(Into::into).collect();
+        self
+    }
+
     /// The app's version for the first line of each run's log; pass
     /// `env!("CARGO_PKG_VERSION")`.
     pub fn version(mut self, version: &str) -> Self {
@@ -200,6 +216,9 @@ impl LogBuilder<'_> {
     /// without it.
     pub fn init(self) -> io::Result<LogGuard> {
         let dir = self.dirs.logs().to_path_buf();
+        if !self.former_names.is_empty() {
+            prune_former(&dir, &self.file_name, &self.former_names, self.keep);
+        }
         let mut file_error = None;
         let (file, guard, path) = match open_writer(&dir, &self.file_name, self.rotation, self.keep)
         {
@@ -248,6 +267,9 @@ impl LogBuilder<'_> {
             logs = %dir.display(),
             "logging started"
         );
+        if cfg!(debug_assertions) && self.dirs.channel() == crate::Channel::Release {
+            tracing::warn!("debug build using the release build's files");
+        }
         Ok(LogGuard {
             _guard: guard,
             dir,
@@ -375,6 +397,46 @@ fn prune_runs(dir: &Path, prefix: &str, keep: usize) {
     }
 }
 
+/// Whether `file` is a log file written under `name` (`name.….log` or `name-….log`).
+fn is_log_of(file: &str, name: &str) -> bool {
+    file.ends_with(".log")
+        && file
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('-'))
+}
+
+/// Keep the newest `keep` of the current and former log files together; delete
+/// the former ones beyond that.
+fn prune_former(dir: &Path, current: &str, former: &[String], keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut logs: Vec<(std::time::SystemTime, bool, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            // A former name can be a prefix of the current one (`gw2` and
+            // `gw2-companion`): the current name decides first.
+            let is_former = if is_log_of(&name, current) {
+                false
+            } else if former.iter().any(|f| is_log_of(&name, f)) {
+                true
+            } else {
+                return None;
+            };
+            let modified = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((modified, is_former, e.path()))
+        })
+        .collect();
+    logs.sort_by_key(|l| std::cmp::Reverse(l.0)); // newest first
+    for (_, is_former, path) in logs.into_iter().skip(keep) {
+        if is_former {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// `YYYYMMDD-HHMMSS` in UTC, without a date crate.
 fn utc_stamp() -> String {
     let secs = std::time::SystemTime::now()
@@ -456,6 +518,38 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, ["other-0.log", "plugin-3.log", "plugin-4.log"]);
+    }
+
+    #[test]
+    fn former_log_files_expire_with_the_current_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let write = |name: &str| {
+            std::fs::write(tmp.path().join(name), "").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        };
+        // Oldest first.
+        write("app.2026-12-01.log");
+        write("app.2026-12-02.log");
+        write("gw2.2026-12-02.log"); // a former name that prefixes the current one
+        write("gw2-companion.2026-12-03.log");
+        write("unrelated.log");
+        write("gw2-companion.2026-12-04.log");
+        prune_former(tmp.path(), "gw2-companion", &["app".into(), "gw2".into()], 3);
+
+        let mut left: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "gw2-companion.2026-12-03.log",
+                "gw2-companion.2026-12-04.log",
+                "gw2.2026-12-02.log",
+                "unrelated.log",
+            ]
+        );
     }
 
     #[test]

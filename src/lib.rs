@@ -34,4 +34,4 @@ pub mod fs;
 #[cfg(feature = "logging")]
 pub mod logging;
 
-pub use app_dirs::{AppDirs, Builder, Channel, DEFAULT_VENDOR, Kind};
+pub use app_dirs::{Adoption, AppDirs, Builder, Channel, DEFAULT_VENDOR, Kind};

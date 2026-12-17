@@ -197,16 +197,58 @@ impl AppDirs {
 
     /// Move a file or folder an older version kept at `old` to `name` under
     /// `kind`, unless something is already there. See [`crate::fs::adopt`].
-    /// Returns where to use it: the new place, or `old` if the move failed.
-    pub fn adopt(&self, old: impl AsRef<Path>, kind: Kind, name: impl AsRef<Path>) -> PathBuf {
-        let old = old.as_ref();
-        let new = self.get(kind).join(name);
-        match crate::fs::adopt(old, &new) {
-            Ok(_) => new,
+    ///
+    /// Call it before [`logging`](Self::logging) starts (logging creates the new
+    /// logs folder, after which old logs can no longer be adopted), keep what it
+    /// returns, and call [`Adoption::log`] once logging is up.
+    /// [`Adoption::path`] is where to use the file: the new place, or the old one
+    /// if the move failed.
+    pub fn adopt(&self, old: impl AsRef<Path>, kind: Kind, name: impl AsRef<Path>) -> Adoption {
+        let from = old.as_ref().to_path_buf();
+        let to = self.get(kind).join(name);
+        let result = crate::fs::adopt(&from, &to);
+        Adoption { from, to, result }
+    }
+
+    /// Open a folder in the system file manager (Explorer, Finder, or
+    /// `xdg-open`), creating it first. For "Open log folder" buttons.
+    pub fn reveal(&self, kind: Kind) -> io::Result<()> {
+        crate::fs::reveal(self.get(kind))
+    }
+}
+
+/// What [`AppDirs::adopt`] did, kept so it can be logged once logging is up.
+#[derive(Debug)]
+pub struct Adoption {
+    pub from: PathBuf,
+    pub to: PathBuf,
+    pub result: io::Result<crate::fs::Adopted>,
+}
+
+impl Adoption {
+    /// Where to use it: the new place, or the old one if the move failed.
+    pub fn path(&self) -> &Path {
+        if self.result.is_ok() { &self.to } else { &self.from }
+    }
+
+    /// Whether this run moved it.
+    pub fn moved(&self) -> bool {
+        matches!(self.result, Ok(crate::fs::Adopted::Moved))
+    }
+
+    /// Log what happened: a move at `info`, a failure at `error`, nothing to do
+    /// at `debug`.
+    pub fn log(&self) {
+        use crate::fs::Adopted;
+        let (from, to) = (self.from.display(), self.to.display());
+        match &self.result {
+            Ok(Adopted::Moved) => tracing::info!(%from, %to, "moved to the new location"),
+            Ok(Adopted::NothingThere) => tracing::debug!(%from, "nothing to move"),
+            Ok(Adopted::AlreadyThere) => {
+                tracing::debug!(%from, %to, "already at the new location; old one left alone")
+            }
             Err(error) => {
-                tracing::error!(%error, from = %old.display(), to = %new.display(),
-                    "could not move; using it where it is");
-                old.to_path_buf()
+                tracing::error!(%error, %from, %to, "could not move; using it where it is")
             }
         }
     }
@@ -241,6 +283,8 @@ impl Builder {
     }
 
     /// Force a channel, e.g. a debug build reading release data on purpose.
+    /// Wins over `<APP>_CHANNEL`, which does the same from the environment
+    /// (`release` or `dev`; debug builds only).
     pub fn channel(mut self, channel: Channel) -> Self {
         self.channel = Some(channel);
         self
@@ -269,8 +313,25 @@ impl Builder {
     pub fn build(self) -> io::Result<AppDirs> {
         validate_segment("app name", &self.app)?;
         validate_segment("vendor", &self.vendor)?;
-        let channel = self.channel.unwrap_or_else(Channel::current);
         let prefix = env_prefix(&self.app);
+        let channel = match self.channel {
+            Some(channel) => channel,
+            // Like profiles, a dev tool: a release build ignores it.
+            None if self.read_env && cfg!(debug_assertions) => {
+                match std::env::var(format!("{prefix}_CHANNEL")) {
+                    Ok(v) if v.eq_ignore_ascii_case("release") => Channel::Release,
+                    Ok(v) if v.eq_ignore_ascii_case("dev") || v.is_empty() => Channel::Dev,
+                    Ok(v) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("{prefix}_CHANNEL is {v:?}; use \"release\" or \"dev\""),
+                        ));
+                    }
+                    Err(_) => Channel::current(),
+                }
+            }
+            None => Channel::current(),
+        };
 
         let profile = self.profile.or_else(|| {
             // Profiles from the environment are a dev tool: a release user can't
@@ -452,6 +513,30 @@ mod tests {
         assert_eq!(hearth.channel(), Channel::Dev);
         assert_eq!(hearth.profile(), None);
         assert_eq!(hearth.folder_name(), "hearth-dev");
+    }
+
+    #[test]
+    fn adopt_reports_what_it_did_and_where_to_look() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = Builder::new("t").root(tmp.path().join("new")).build().unwrap();
+        let old = tmp.path().join("old/settings.json");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, "{}").unwrap();
+
+        let first = dirs.adopt(&old, Kind::Config, "settings.json");
+        assert!(first.moved());
+        assert_eq!(first.path(), dirs.config().join("settings.json"));
+        let again = dirs.adopt(&old, Kind::Config, "settings.json");
+        assert!(!again.moved());
+        assert_eq!(again.path(), dirs.config().join("settings.json"));
+
+        // An empty name adopts a whole folder as the root itself.
+        let old_logs = tmp.path().join("old/logs");
+        std::fs::create_dir_all(&old_logs).unwrap();
+        std::fs::write(old_logs.join("app.2026-12-01.log"), "x").unwrap();
+        let logs = dirs.adopt(&old_logs, Kind::Logs, "");
+        assert!(logs.moved(), "{:?}", logs.result);
+        assert!(dirs.logs().join("app.2026-12-01.log").is_file());
     }
 
     #[test]

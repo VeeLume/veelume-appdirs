@@ -83,30 +83,87 @@ pub fn save_json<T: serde::Serialize + ?Sized>(path: &Path, value: &T) -> io::Re
 /// SQLite keeps these beside a database; they move with it.
 const COMPANIONS: &[&str] = &["-wal", "-shm", "-journal"];
 
+/// What [`adopt`] found and did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Adopted {
+    /// Moved from the old place to the new one.
+    Moved,
+    /// Nothing at the old place.
+    NothingThere,
+    /// The new place already had one; the old one was left alone.
+    AlreadyThere,
+}
+
 /// Move a file or folder from where an older version kept it (`old`) to `new`.
 ///
-/// Nothing happens, and `Ok(false)` comes back, when `old` doesn't exist or `new`
-/// already does (the new place wins; the old one is left alone). A file brings
-/// SQLite's `-wal`, `-shm` and `-journal` files with it. Across drives it copies
-/// then deletes.
-pub fn adopt(old: &Path, new: &Path) -> io::Result<bool> {
-    if !old.exists() || new.exists() {
-        return Ok(false);
+/// Nothing moves when `old` doesn't exist or `new` already does (the new place
+/// wins; the old one is left alone). A file brings SQLite's `-wal`, `-shm` and
+/// `-journal` files with it, all or nothing: if any part fails to move, what
+/// already moved is moved back, so a database is never split from its WAL.
+/// Across drives it copies then deletes.
+///
+/// It doesn't log, since it usually runs before logging starts (adopt old logs
+/// before [`AppDirs::logging`](crate::AppDirs::logging) creates the new folder):
+/// log the result once logging is up.
+pub fn adopt(old: &Path, new: &Path) -> io::Result<Adopted> {
+    if !old.exists() {
+        return Ok(Adopted::NothingThere);
+    }
+    if new.exists() {
+        return Ok(Adopted::AlreadyThere);
     }
     if let Some(parent) = new.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let mut parts = vec![(old.to_path_buf(), new.to_path_buf())];
     if old.is_file() {
         for suffix in COMPANIONS {
             let companion = with_suffix(old, suffix);
             if companion.exists() {
-                move_path(&companion, &with_suffix(new, suffix))?;
+                parts.push((companion, with_suffix(new, suffix)));
             }
         }
     }
-    move_path(old, new)?;
-    tracing::info!(from = %old.display(), to = %new.display(), "moved to the new location");
-    Ok(true)
+    let mut done: Vec<&(PathBuf, PathBuf)> = Vec::new();
+    for part in &parts {
+        if let Err(error) = move_path(&part.0, &part.1) {
+            // Put back what moved, newest first, so the old place is whole again.
+            let mut stuck = Vec::new();
+            for (from, to) in done.into_iter().rev() {
+                if let Err(e) = move_path(to, from) {
+                    stuck.push(format!("{} ({e})", to.display()));
+                }
+            }
+            return Err(if stuck.is_empty() {
+                error
+            } else {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "{error}; and could not move back: {}",
+                        stuck.join(", ")
+                    ),
+                )
+            });
+        }
+        done.push(part);
+    }
+    Ok(Adopted::Moved)
+}
+
+/// Open `dir` in the system file manager, creating it first. Returns once the
+/// file manager is started; whether it showed the folder is not reported (on
+/// Windows, Explorer's exit code says nothing about that).
+pub fn reveal(dir: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let program = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(program).arg(dir).spawn().map(|_| ())
 }
 
 fn move_path(from: &Path, to: &Path) -> io::Result<()> {
@@ -195,11 +252,29 @@ mod tests {
         std::fs::write(&old, "db").unwrap();
         std::fs::write(with_suffix(&old, "-wal"), "wal").unwrap();
 
-        assert!(adopt(&old, &new).unwrap());
+        assert_eq!(adopt(&old, &new).unwrap(), Adopted::Moved);
         assert_eq!(std::fs::read_to_string(&new).unwrap(), "db");
         assert_eq!(std::fs::read_to_string(with_suffix(&new, "-wal")).unwrap(), "wal");
         assert!(!old.exists());
-        assert!(!adopt(&old, &new).unwrap(), "a second run does nothing");
+        assert!(!with_suffix(&old, "-wal").exists());
+        assert_eq!(adopt(&old, &new).unwrap(), Adopted::NothingThere);
+    }
+
+    #[test]
+    fn a_failed_companion_move_puts_the_database_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = tmp.path().join("old/app.db");
+        let new = tmp.path().join("new/app.db");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, "db").unwrap();
+        std::fs::write(with_suffix(&old, "-wal"), "wal").unwrap();
+        // A folder where the WAL should go makes that one rename fail.
+        std::fs::create_dir_all(with_suffix(&new, "-wal").join("blocker")).unwrap();
+
+        assert!(adopt(&old, &new).is_err());
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "db");
+        assert_eq!(std::fs::read_to_string(with_suffix(&old, "-wal")).unwrap(), "wal");
+        assert!(!new.exists(), "nothing is left half-moved");
     }
 
     #[test]
@@ -209,11 +284,11 @@ mod tests {
         let new = tmp.path().join("v/app/cache");
         std::fs::create_dir_all(old.join("x")).unwrap();
         std::fs::write(old.join("x/f"), "1").unwrap();
-        assert!(adopt(&old, &new).unwrap());
+        assert_eq!(adopt(&old, &new).unwrap(), Adopted::Moved);
         assert_eq!(std::fs::read_to_string(new.join("x/f")).unwrap(), "1");
 
         std::fs::create_dir_all(&old).unwrap();
-        assert!(!adopt(&old, &new).unwrap());
+        assert_eq!(adopt(&old, &new).unwrap(), Adopted::AlreadyThere);
         assert!(old.exists(), "the old one is left alone when the new one exists");
     }
 }
